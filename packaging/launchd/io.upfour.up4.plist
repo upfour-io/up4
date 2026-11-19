@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  up4 listen as a LaunchAgent (macOS). It runs in your login session, so
+  notify handlers can show notifications, and it uses the key saved by
+  `up4 login`.
+
+    sed -e "s|__UP4__|$(command -v up4)|" -e "s|__HOME__|$HOME|g" \
+      io.upfour.up4.plist > ~/Library/LaunchAgents/io.upfour.up4.plist
+    mkdir -p ~/Library/Logs/up4
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.upfour.up4.plist
+
+  Stop it with
+    launchctl bootout gui/$(id -u)/io.upfour.up4
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.upfour.up4</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__UP4__</string>
+    <string>listen</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- launchd starts with a short PATH; handlers often need Homebrew tools. -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- Restart after a failure, not after a clean stop. -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <!-- A revoked key ends up4 with exit code 3; wait a minute between tries. -->
+  <key>ThrottleInterval</key>
+  <integer>60</integer>
+  <key>ExitTimeOut</key>
+  <integer>30</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/up4/listen.log</string>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/up4/listen.log</string>
+</dict>
+</plist>

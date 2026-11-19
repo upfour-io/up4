@@ -1,0 +1,29 @@
+# up4 listen on a NAS (Synology, QNAP, Unraid or any Docker host).
+#
+#   1. docker compose build
+#   2. Write an example configuration next to this file and edit it:
+#        docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/etc/up4" up4 config init
+#        chmod 644 config.yaml   # the container user must read it; it holds no secrets
+#   3. Put the key in up4.env (one line UP4_API_KEY=pls_…), chmod 600 up4.env
+#   4. docker compose up -d && docker compose logs -f
+#      Only once config.yaml exists: Docker would create a directory in its place.
+#
+# Handlers run inside the container as user 10001. A handler that should act
+# on the NAS itself needs what it calls mounted in, or a forward handler to a
+# local service instead. Handlers never see UP4_API_KEY.
+
+services:
+  up4:
+    image: up4:latest
+    build: ../..
+    restart: unless-stopped
+    # The name this machine has in up4; without it the container ID is used.
+    environment:
+      UP4_RUNNER_NAME: office-nas
+    env_file: up4.env
+    volumes:
+      - ./config.yaml:/etc/up4/config.yaml:ro
+      - up4-state:/var/lib/up4
+
+volumes:
+  up4-state:

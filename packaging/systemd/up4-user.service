@@ -1,0 +1,23 @@
+# up4 listen in your own desktop session (Linux, systemd user service).
+# Use this one for notify handlers: a desktop notification needs your
+# session. It uses the key saved by `up4 login`.
+#
+#   install -D -m 0644 up4-user.service ~/.config/systemd/user/up4.service
+#   systemctl --user daemon-reload && systemctl --user enable --now up4
+#   journalctl --user -u up4 -f
+
+[Unit]
+Description=up4 listen: hands up4 events to local handlers
+Documentation=https://github.com/upfour-io/up4
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/up4 listen
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=3 4
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,47 @@
+# up4 listen as a system service (Linux, systemd).
+#
+# Handlers run as the user below, with only what that user may do.
+#
+#   sudo useradd --system --home-dir /var/lib/up4 --shell /usr/sbin/nologin up4
+#   sudo install -m 0755 up4 /usr/local/bin/up4
+#   sudo install -d -m 0750 -o root -g up4 /etc/up4
+#   sudo install -m 0640 -o root -g up4 config.yaml /etc/up4/config.yaml
+#   sudo install -m 0600 -o root -g root /dev/null /etc/up4/env
+#   sudoedit /etc/up4/env      # one line: UP4_API_KEY=pls_…
+#   sudo install -m 0644 up4.service /etc/systemd/system/up4.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now up4
+#   journalctl -u up4 -f
+#
+# systemd reads /etc/up4/env as root before it starts up4, so the key file
+# stays unreadable for the service user and for handlers. Handlers never see
+# UP4_API_KEY: they get only PATH, HOME, LANG, TMPDIR and the XDG directories.
+
+[Unit]
+Description=up4 listen: hands up4 events to local handlers
+Documentation=https://github.com/upfour-io/up4
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=up4
+Group=up4
+EnvironmentFile=/etc/up4/env
+# /etc/up4/config.yaml, and the machine ID and limits under /var/lib/up4.
+Environment=XDG_CONFIG_HOME=/etc XDG_STATE_HOME=/var/lib
+StateDirectory=up4
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/up4 listen
+Restart=on-failure
+RestartSec=10
+# 3: key revoked or missing a scope, 4: configuration error. Restarting
+# does not help; fix the key or the configuration, then start again.
+RestartPreventExitStatus=3 4
+TimeoutStopSec=30
+PrivateTmp=yes
+# Turn this on when no handler needs sudo (a narrow sudoers rule for one
+# restart command, for example); it blocks sudo for every handler.
+#NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
