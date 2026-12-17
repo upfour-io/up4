@@ -30,15 +30,13 @@ type event struct {
 }
 
 // delivery is the unit passed from the stream reader to the handler engine.
-// Acting is evaluated at admission time. A nil Acting function means the
-// stage-0 default, where the runner is acting until a role frame arrives.
+// Replay marks up4 replay: with --run it acts without a lock, on purpose.
 type delivery struct {
 	Event        event
 	Received     time.Time
 	Replay       bool
 	Preview      bool
 	BufferWindow time.Duration
-	Acting       func() bool
 }
 
 func parseEvent(raw json.RawMessage) (event, error) {
@@ -106,16 +104,22 @@ func parseEvent(raw json.RawMessage) (event, error) {
 	return e, nil
 }
 
+// parseEventTime prefers created_at_ms: upfour writes created_at in whole seconds,
+// which made age_ms and max_age up to a second too old (Plan 116 S4).
 func parseEventTime(value string, milliseconds int64) (time.Time, error) {
+	var parsed time.Time
 	if strings.TrimSpace(value) != "" {
 		t, err := time.Parse(time.RFC3339Nano, value)
 		if err != nil {
 			return time.Time{}, err
 		}
-		return t.UTC(), nil
+		parsed = t.UTC()
 	}
 	if milliseconds > 0 {
 		return time.UnixMilli(milliseconds).UTC(), nil
+	}
+	if !parsed.IsZero() {
+		return parsed, nil
 	}
 	return time.Time{}, fmt.Errorf("created_at is missing")
 }

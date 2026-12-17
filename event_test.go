@@ -30,6 +30,20 @@ func TestParseEventDerivesIncidentMonitorHostAndTags(t *testing.T) {
 	}
 }
 
+// upfour sends created_at in whole seconds next to the precise created_at_ms.
+func TestParseEventPrefersMillisecondsOverWholeSecondCreatedAt(t *testing.T) {
+	ev, err := parseEvent(json.RawMessage(`{"type":"incident.opened","created_at":"2026-11-19T23:48:41Z","created_at_ms":1795132121398,"data":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ev.CreatedAt.Equal(time.UnixMilli(1795132121398).UTC()) {
+		t.Fatalf("created_at = %v; want the created_at_ms time", ev.CreatedAt)
+	}
+	if _, err := parseEvent(json.RawMessage(`{"type":"incident.opened","created_at":"yesterday","created_at_ms":1795132121398,"data":{}}`)); err == nil {
+		t.Fatal("an invalid created_at was accepted")
+	}
+}
+
 func TestParseEventUsesMillisecondsAndAllowsSSECursorID(t *testing.T) {
 	ev, err := parseEvent(json.RawMessage(`{"type":"incident.resolved","created_at_ms":1763553600123,"data":{}}`))
 	if err != nil {

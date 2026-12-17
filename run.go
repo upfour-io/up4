@@ -22,7 +22,7 @@ func runCommand(ctx context.Context, api *apiClient, base string, args []string,
 	}
 	// Name problems (a wrong slug format, a missing key for an ID) stop here,
 	// before the job runs. A lookup that fails on the network does not keep
-	// the job from running; up4 then reports the run as missed.
+	// the job from running; upfour then reports the run as missed.
 	target, lookupErr := resolvePingTarget(ctx, api, base, job)
 	var local *cliError
 	if errors.As(lookupErr, &local) && local.code == 4 {
@@ -62,8 +62,8 @@ func splitRunArgs(args []string) (string, []string, error) {
 }
 
 // runChild runs the command with this process's terminal and environment.
-// An interrupt or termination of up4 is passed on to the command, which then
-// decides how to end; up4 waits for it.
+// An interrupt or termination of upfour is passed on to the command, which then
+// decides how to end; upfour waits for it.
 func runChild(ctx context.Context, argv []string, in io.Reader, out, stderr io.Writer) int {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, out, stderr

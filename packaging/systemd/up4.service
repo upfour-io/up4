@@ -12,6 +12,9 @@
 #   sudo systemctl daemon-reload && sudo systemctl enable --now up4
 #   journalctl -u up4 -f
 #
+# Update: install the new binary over /usr/local/bin/up4 as above, then
+#   sudo systemctl restart up4
+#
 # systemd reads /etc/up4/env as root before it starts up4, so the key file
 # stays unreadable for the service user and for handlers. Handlers never see
 # UP4_API_KEY: they get only PATH, HOME, LANG, TMPDIR and the XDG directories.

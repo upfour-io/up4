@@ -150,7 +150,7 @@ func TestReplayCommandPreviewsAndRequiresRunFlag(t *testing.T) {
 		calls.Add(1)
 		w.WriteHeader(204)
 	}))
-	var reports atomic.Int32
+	var results atomic.Int32
 	server := newFakeServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/runner/events/event-one":
@@ -158,9 +158,14 @@ func TestReplayCommandPreviewsAndRequiresRunFlag(t *testing.T) {
 		case "/v1/incidents/incident-one/context":
 			io.WriteString(w, `{"data":{"incident":{"id":"incident-one"}}}`)
 		case "/v1/runner/runs":
-			reports.Add(1)
-			w.WriteHeader(201)
-			io.WriteString(w, `{"data":{"id":"report"}}`)
+			var report runReport
+			if err := json.NewDecoder(r.Body).Decode(&report); err != nil || (report.Stage != "started" && report.Stage != "finished") {
+				t.Errorf("run report %+v: %v", report, err)
+			}
+			if report.Stage == "finished" {
+				results.Add(1)
+			}
+			created(w)
 		default:
 			t.Errorf("unexpected API request %s", r.URL.Path)
 			http.NotFound(w, r)
@@ -169,11 +174,11 @@ func TestReplayCommandPreviewsAndRequiresRunFlag(t *testing.T) {
 	path := configFileForTest(t, "handlers:\n  - name: send\n    type: forward\n    url: "+receiver.URL+"\n    secret: key\n")
 	args := []string{"--api-url", server.URL, "replay", "event-one", "--config", path}
 	var output strings.Builder
-	if err := run(t.Context(), args, nil, io.Discard, &output); err != nil || calls.Load() != 0 || reports.Load() != 0 || !strings.Contains(output.String(), "would run") || !strings.Contains(output.String(), receiver.URL) {
+	if err := run(t.Context(), args, nil, io.Discard, &output); err != nil || calls.Load() != 0 || results.Load() != 0 || !strings.Contains(output.String(), "would run") || !strings.Contains(output.String(), receiver.URL) {
 		t.Fatalf("preview: %v, %s", err, output.String())
 	}
-	if err := run(t.Context(), append(args, "--run"), nil, io.Discard, &output); err != nil || calls.Load() != 1 || reports.Load() != 1 {
-		t.Fatalf("explicit execution: %v, receiver=%d reports=%d\n%s", err, calls.Load(), reports.Load(), output.String())
+	if err := run(t.Context(), append(args, "--run"), nil, io.Discard, &output); err != nil || calls.Load() != 1 || results.Load() != 1 {
+		t.Fatalf("explicit execution: %v, receiver=%d results=%d\n%s", err, calls.Load(), results.Load(), output.String())
 	}
 }
 
@@ -202,7 +207,7 @@ func TestListenAndTargetedTestShareMachineIdentity(t *testing.T) {
 			}
 			fmt.Fprintf(w, "event: event\nid: sample\ndata: {\"id\":\"sample\",\"type\":\"incident.opened\",\"created_at\":\"%s\",\"simulated\":true,\"client_id\":null,\"data\":{}}\n\n", timestamp(time.Now()))
 			f.Flush()
-			// A simulated event has no incident in up4, so the skip stays in
+			// A simulated event has no incident in upfour, so the skip stays in
 			// the local log and no run report follows.
 			fmt.Fprint(w, "event: goodbye\ndata: {\"reason\":\"key_revoked\",\"message\":\"revoked\",\"retry\":false}\n\n")
 		case "/v1/runner/test":
@@ -266,7 +271,7 @@ func TestListenAndTargetedTestShareMachineIdentity(t *testing.T) {
 	if err := scan.Err(); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"would run", "/bin/false", "max_age=1m0s", "Connected to up4", "Received incident.opened", "goodbye"} {
+	for _, want := range []string{"would run", "/bin/false", "max_age=1m0s", "Connected to upfour", "Received incident.opened", "goodbye"} {
 		if !strings.Contains(text.String(), want) {
 			t.Errorf("JSON-lines log missing %q", want)
 		}

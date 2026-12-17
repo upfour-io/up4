@@ -19,9 +19,6 @@ import (
 
 const defaultAPIURL = "https://app.upfour.io"
 
-// Release builds may set version with -ldflags "-X main.version=...".
-var version = "dev"
-
 type runnerIdentity struct {
 	ID      string `json:"id"`
 	Name    string `json:"name"`
@@ -192,6 +189,13 @@ func (a *apiClient) jsonOnce(ctx context.Context, method, path string, data []by
 		return fmt.Errorf("API response exceeds %d bytes", limit)
 	}
 	if out == nil || resp.StatusCode == http.StatusNoContent {
+		return nil
+	}
+	// A paginated list keeps its cursor next to the data.
+	if page, ok := out.(*listPage); ok {
+		if err := json.Unmarshal(b, page); err != nil || len(page.Data) == 0 {
+			return fmt.Errorf("unexpected API response without a data envelope")
+		}
 		return nil
 	}
 	// Every public JSON answer is wrapped in {"data": ...}.

@@ -186,7 +186,7 @@ func resolvePingTarget(ctx context.Context, api *apiClient, base, ref string) (p
 			return pingTarget{}, fmt.Errorf("looking up the scheduled job: %w", err)
 		}
 		if job.RunnerID != "" {
-			return pingTarget{}, failed(4, "this job is the offline alarm of a connected machine; up4 confirms it itself")
+			return pingTarget{}, failed(4, "this job is the offline alarm of a connected machine; upfour confirms it itself")
 		}
 		if job.Slug == "" {
 			return pingTarget{}, failed(5, "the API returned the job without a slug")

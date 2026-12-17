@@ -137,7 +137,7 @@ func validateKey(raw string) (string, error) {
 }
 
 func promptKey(in io.Reader, stderr io.Writer) (string, error) {
-	fmt.Fprint(stderr, "up4 API key: ")
+	fmt.Fprint(stderr, "upfour API key: ")
 	if f, ok := in.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
 		key, err := term.ReadPassword(int(f.Fd()))
 		fmt.Fprintln(stderr)

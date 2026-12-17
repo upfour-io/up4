@@ -5,6 +5,9 @@
 #   install -D -m 0644 up4-user.service ~/.config/systemd/user/up4.service
 #   systemctl --user daemon-reload && systemctl --user enable --now up4
 #   journalctl --user -u up4 -f
+#
+# Update: install the new binary over /usr/local/bin/up4, then
+#   systemctl --user restart up4
 
 [Unit]
 Description=up4 listen: hands up4 events to local handlers

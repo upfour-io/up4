@@ -1,4 +1,6 @@
+# The build sees the source and the release tag, never a configuration or key.
 *
 !go.mod
 !go.sum
 !*.go
+!.git

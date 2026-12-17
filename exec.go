@@ -21,7 +21,13 @@ func (e *engine) executeExec(ctx context.Context, h handlerConfig, d delivery, b
 	if !e.cfg.KeepPackages {
 		defer os.Remove(packageFile)
 	}
-	cmd := exec.Command(h.Command[0], h.Command[1:]...)
+	// The handler runs under a guard in its own process group (guard.go).
+	cmd, lifeline, keep, err := guardedCommand(h.Command)
+	if err != nil {
+		e.writeLog("handler.exec", "could not start handler", map[string]any{"handler": h.Name, "error": err.Error()})
+		return -1, "failed"
+	}
+	defer keep.Close()
 	cmd.Stdin = strings.NewReader(string(body))
 	// Keep the environment deliberately small. Package fields and arbitrary
 	// event content must never become command-line or ambient environment data.
@@ -36,13 +42,12 @@ func (e *engine) executeExec(ctx context.Context, h handlerConfig, d delivery, b
 		"UP4_SIMULATED="+boolString(d.Event.Simulated),
 		"UP4_RUNNER_NAME="+e.runnerName())
 	cmd.Env = env
-	if runtime.GOOS != "windows" {
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	}
 	var stdout, stderr boundedBuffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	lifeline.Close()
+	if err != nil {
 		e.writeLog("handler.exec", "could not start handler", map[string]any{"handler": h.Name, "error": err.Error()})
 		return -1, "failed"
 	}

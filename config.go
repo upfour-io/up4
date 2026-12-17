@@ -29,7 +29,14 @@ type handlerConfig struct {
 	MaxAge, Timeout, Cooldown          time.Duration
 	MaxRunsPerHour, Concurrency        int
 	AllowSimulated, WithContext        bool
+	// RunsOn is "one" (one machine per disturbance, behind a lock at upfour)
+	// or "every" (each connected machine). Lock names a lock group that
+	// handlers share instead of locking each on its own.
+	RunsOn, Lock string
 }
+
+// once says whether the handler runs on one machine only and needs the lock.
+func (h handlerConfig) once() bool { return h.RunsOn == "one" }
 
 type config struct {
 	RunnerName   string
@@ -53,6 +60,8 @@ type fileHandler struct {
 	Concurrency    *int           `yaml:"concurrency"`
 	AllowSimulated bool           `yaml:"allow_simulated"`
 	WithContext    *bool          `yaml:"with_context"`
+	RunsOn         string         `yaml:"runs_on"`
+	Lock           string         `yaml:"lock"`
 }
 
 func valueOr[T any](v *T, fallback T) T {
@@ -87,11 +96,14 @@ func loadConfig(path string, allowMissing, resolveSecrets bool) (config, error) 
 	}
 	dec := yaml.NewDecoder(file)
 	dec.KnownFields(true)
-	if err := dec.Decode(&doc); err != nil {
+	// An empty file, or one with only comments, is a configuration without
+	// handlers, the same as no file at all.
+	if err := dec.Decode(&doc); err != nil && err != io.EOF {
 		return c, failed(4, "read config %s: %v", path, err)
-	}
-	if err := dec.Decode(new(any)); err != io.EOF {
-		return c, failed(4, "expected a single YAML document in %s", path)
+	} else if err == nil {
+		if err := dec.Decode(new(any)); err != io.EOF {
+			return c, failed(4, "expected a single YAML document in %s", path)
+		}
 	}
 	if doc.RunnerName != "" && !validName(doc.RunnerName) {
 		return c, failed(4, "runner_name must contain 1–64 printable characters")
@@ -106,6 +118,15 @@ func loadConfig(path string, allowMissing, resolveSecrets bool) (config, error) 
 			Cooldown: valueOr(item.Cooldown, time.Minute), MaxRunsPerHour: valueOr(item.MaxRunsPerHour, 60),
 			// A desktop notice reads the event only; it fetches the context only when asked.
 			Concurrency: valueOr(item.Concurrency, 1), AllowSimulated: item.AllowSimulated, WithContext: valueOr(item.WithContext, item.Type != "notify"),
+			// exec and forward act on the server, so one machine does it;
+			// a desktop notice is for the person at each machine.
+			RunsOn: item.RunsOn, Lock: item.Lock,
+		}
+		if h.RunsOn == "" {
+			h.RunsOn = "one"
+			if h.Type == "notify" {
+				h.RunsOn = "every"
+			}
 		}
 		if !validName(h.Name) || names[h.Name] {
 			return c, failed(4, "each handler needs a unique printable name of 1–64 characters")
@@ -122,6 +143,16 @@ func loadConfig(path string, allowMissing, resolveSecrets bool) (config, error) 
 func (h *handlerConfig) validate(resolveSecrets bool) error {
 	if h.MaxAge <= 0 || h.Timeout <= 0 || h.Cooldown < 0 || h.MaxRunsPerHour < 1 || h.Concurrency < 1 {
 		return errors.New("max_age, timeout, max_runs_per_hour and concurrency must be positive. Cooldown may be zero")
+	}
+	switch {
+	case h.RunsOn != "one" && h.RunsOn != "every":
+		return errors.New("runs_on must be one or every")
+	case h.Type == "notify" && h.RunsOn != "every":
+		return errors.New("notify runs on every machine; runs_on: one is for exec and forward")
+	case h.Lock != "" && (!validName(h.Lock) || h.RunsOn != "one"):
+		return errors.New("lock needs runs_on: one and a printable name of 1–64 characters")
+	case h.once() && (h.Timeout+lockBuffer > lockHoldMax || h.Cooldown > lockHoldMax):
+		return errors.New("with runs_on: one, timeout may be at most 23h59m30s and cooldown at most 24h")
 	}
 	for _, list := range [][]string{h.Filters.Events, h.Filters.Clients, h.Filters.Monitors, h.Filters.Tags} {
 		for _, s := range list {
@@ -197,12 +228,16 @@ func (c config) describe(w io.Writer) {
 	for _, h := range c.Handlers {
 		fmt.Fprintf(w, "%s (%s) → %s\n", h.Name, h.Type, h.destination())
 		fmt.Fprintf(w, "  events=%q clients=%q monitors=%q tags=%q\n", h.Filters.Events, h.Filters.Clients, h.Filters.Monitors, h.Filters.Tags)
-		fmt.Fprintf(w, "  max_age=%s timeout=%s cooldown=%s max_runs_per_hour=%d concurrency=%d allow_simulated=%t with_context=%t\n",
-			h.MaxAge, h.Timeout, h.Cooldown, h.MaxRunsPerHour, h.Concurrency, h.AllowSimulated, h.WithContext)
+		fmt.Fprintf(w, "  max_age=%s timeout=%s cooldown=%s max_runs_per_hour=%d concurrency=%d allow_simulated=%t with_context=%t runs_on=%s",
+			h.MaxAge, h.Timeout, h.Cooldown, h.MaxRunsPerHour, h.Concurrency, h.AllowSimulated, h.WithContext, h.RunsOn)
+		if h.Lock != "" {
+			fmt.Fprintf(w, " lock=%q", h.Lock)
+		}
+		fmt.Fprintln(w)
 	}
 }
 
-const exampleConfig = `# up4 CLI configuration. Handlers run under your responsibility.
+const exampleConfig = `# upfour CLI configuration. Handlers run under your responsibility.
 # runner_name defaults to this machine's hostname.
 # runner_name: agency-nas
 # keep_packages: false
@@ -225,6 +260,11 @@ handlers: []
 #     concurrency: 1
 #     allow_simulated: false
 #     with_context: true
+#     # With several connected machines, exec and forward run on one of
+#     # them per disturbance; the others log which machine acted. Handlers
+#     # with the same lock exclude each other.
+#     runs_on: one              # or every: each machine runs it
+#     # lock: restart-web
 #   - name: workflow
 #     type: forward
 #     url: http://127.0.0.1:5678/webhook/up4
@@ -232,7 +272,7 @@ handlers: []
 #     filters:
 #       events: [incident.resolved]
 #   # A desktop notification (macOS, Linux desktop). It runs on every
-#   # connected machine, acting or observing.
+#   # connected machine.
 #   - name: desk
 #     type: notify
 #     filters:

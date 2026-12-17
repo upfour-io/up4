@@ -331,7 +331,7 @@ func TestTestCommandPlaysTheWholeIncidentByDefault(t *testing.T) {
 	}
 }
 
-func TestNotifyRunsWithoutARoleAndReportsItsKind(t *testing.T) {
+func TestNotifyRunsWithoutALockAndReportsItsKind(t *testing.T) {
 	dir := t.TempDir()
 	argsFile := filepath.Join(dir, "args")
 	saved := notifierCommand
@@ -340,7 +340,7 @@ func TestNotifyRunsWithoutARoleAndReportsItsKind(t *testing.T) {
 	}
 	t.Cleanup(func() { notifierCommand = saved })
 
-	reports := make(chan runReport, 1)
+	reports := make(chan runReport, 8)
 	api := testAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var report runReport
 		_ = json.NewDecoder(r.Body).Decode(&report)
@@ -352,8 +352,8 @@ func TestNotifyRunsWithoutARoleAndReportsItsKind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Handlers[0].WithContext {
-		t.Fatal("notify fetches the context by default")
+	if cfg.Handlers[0].WithContext || cfg.Handlers[0].RunsOn != "every" {
+		t.Fatalf("notify defaults = %+v, want no context and runs_on every", cfg.Handlers[0])
 	}
 	e, err := newEngine(api, cfg, dir, nil)
 	if err != nil {
@@ -364,7 +364,7 @@ func TestNotifyRunsWithoutARoleAndReportsItsKind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.handle(t.Context(), delivery{Event: ev, Received: time.Now(), Acting: func() bool { return false }}); err != nil {
+	if err := e.handle(t.Context(), delivery{Event: ev, Received: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	e.wait()
@@ -372,13 +372,14 @@ func TestNotifyRunsWithoutARoleAndReportsItsKind(t *testing.T) {
 	if err != nil || string(got) != "up4: Incident opened\nCheckout is down · HTTP 503\n" {
 		t.Fatalf("notification = %q, %v", got, err)
 	}
-	select {
-	case report := <-reports:
-		if report.Kind != "notify" || report.Outcome != "succeeded" || report.Stage != "finished" {
-			t.Fatalf("report = %+v", report)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("no run report")
+	// wait has sent every report by now.
+	close(reports)
+	var sent []runReport
+	for report := range reports {
+		sent = append(sent, report)
+	}
+	if sent = withoutStart(sent); len(sent) != 1 || sent[0].Kind != "notify" || sent[0].Stage != "finished" || sent[0].Outcome != "succeeded" {
+		t.Fatalf("reports = %+v, want one result of kind notify", sent)
 	}
 }
 

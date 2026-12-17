@@ -93,7 +93,19 @@ func (s protectionStore) slot(limit int) (*os.File, error) {
 	return nil, nil
 }
 
-func (s protectionStore) reserve(h handlerConfig, d delivery, key string) (slot *os.File, reason string, err error) {
+// reservation is one admitted run: its slot and when its history entry began.
+type reservation struct {
+	store   protectionStore
+	slot    *os.File
+	eventID string
+	started time.Time
+}
+
+// reserve admits one run, or says why not. up4 replay repeats an event on
+// purpose (Plan 116 R28): this event's earlier runs neither make it a
+// duplicate nor start a cooldown for it. Runs for other events still do, and
+// the hourly and concurrency limits count every run.
+func (s protectionStore) reserve(h handlerConfig, d delivery, key string) (run *reservation, reason string, err error) {
 	lock, err := s.lock()
 	if err != nil {
 		return nil, "", err
@@ -107,8 +119,10 @@ func (s protectionStore) reserve(h handlerConfig, d delivery, key string) (slot 
 	entries = slices.DeleteFunc(entries, func(a admission) bool { return !now.Before(a.KeepTill) })
 	hourly := 0
 	for _, a := range entries {
+		sameEvent := a.EventID == d.Event.ID
 		switch {
-		case a.EventID == d.Event.ID && now.Before(a.DedupeTill):
+		case sameEvent && d.Replay:
+		case sameEvent && now.Before(a.DedupeTill):
 			return nil, "duplicate", nil
 		case a.Key == key && now.Sub(a.Started) < h.Cooldown:
 			return nil, "cooldown", nil
@@ -120,7 +134,7 @@ func (s protectionStore) reserve(h handlerConfig, d delivery, key string) (slot 
 	if hourly >= h.MaxRunsPerHour {
 		return nil, "hourly_limit", nil
 	}
-	slot, err = s.slot(h.Concurrency)
+	slot, err := s.slot(h.Concurrency)
 	if err != nil {
 		return nil, "", err
 	}
@@ -145,19 +159,27 @@ func (s protectionStore) reserve(h handlerConfig, d delivery, key string) (slot 
 		slot.Close()
 		return nil, "", err
 	}
-	return slot, "", nil
+	return &reservation{store: s, slot: slot, eventID: d.Event.ID, started: now}, "", nil
 }
 
-// A role or age change before handoff consumes no local run allowance.
-func (s protectionStore) undo(id string) error {
-	lock, err := s.lock()
+// done frees the slot; the history entry stays.
+func (r *reservation) done() { r.slot.Close() }
+
+// undo frees the slot and removes this run from the history. An event too old
+// by now, a lock upfour could not give or a stopping CLI consumes no local run
+// allowance. Earlier runs of the same event stay: they keep it a duplicate.
+func (r *reservation) undo() error {
+	defer r.slot.Close()
+	lock, err := r.store.lock()
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	entries, err := s.history()
+	entries, err := r.store.history()
 	if err != nil {
 		return err
 	}
-	return s.save(slices.DeleteFunc(entries, func(a admission) bool { return a.EventID == id }))
+	return r.store.save(slices.DeleteFunc(entries, func(a admission) bool {
+		return a.EventID == r.eventID && a.Started.Equal(r.started)
+	}))
 }

@@ -9,7 +9,6 @@ import (
 	"math/rand"
 	"net/http"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -57,34 +56,6 @@ func streamBackoff(attempt int) time.Duration {
 	return time.Duration(streamRand() * float64(delay))
 }
 
-type roleState struct {
-	mu          sync.RWMutex
-	observed    bool
-	assignments map[string]bool
-}
-
-func (r *roleState) beginConnection() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.assignments = nil
-}
-
-func (r *roleState) set(assignments map[string]bool) {
-	r.mu.Lock()
-	r.observed = true
-	r.assignments = assignments
-	r.mu.Unlock()
-}
-
-func (r *roleState) acting(clientID string) bool {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if !r.observed {
-		return true
-	}
-	return r.assignments[clientID]
-}
-
 type helloFrame struct {
 	Protocol         int    `json:"protocol"`
 	ConnectionID     string `json:"connection_id"`
@@ -100,19 +71,21 @@ type goodbyeFrame struct {
 	Message      string `json:"message"`
 }
 
-type roleAssignment struct {
-	ClientID *string `json:"client_id"`
-	Role     string  `json:"role"`
-}
-
-type roleFrame struct {
-	Assignments []roleAssignment `json:"assignments"`
-}
-
 type gapFrame struct {
 	LastEventID string `json:"last_event_id"`
 	Reason      string `json:"reason"`
 	SinceMS     int64  `json:"since_ms"`
+}
+
+// gapMessage says what a gap means. Only buffer_exceeded proves a loss; an
+// unknown last event is usually just older than the replay window, as after
+// every API restart in a quiet hour (Plan 116 S4), and then nothing may have
+// happened in between.
+func gapMessage(reason string) string {
+	if reason == "buffer_exceeded" {
+		return "Events after the last received one were lost; no handler ran for them"
+	}
+	return "upfour no longer holds the last received event, so it cannot tell whether events were missed; if any were, no handler ran for them"
 }
 
 type snapshotFrame struct {
@@ -268,7 +241,6 @@ func listen(ctx context.Context, api *apiClient, log *logger, suspected bool, cu
 		worker.Wait()
 	}()
 
-	roles := &roleState{}
 	cursor := streamCursor{file: cursorFile}
 	cursor.load()
 	attempt := 0
@@ -295,8 +267,7 @@ func listen(ctx context.Context, api *apiClient, log *logger, suspected bool, cu
 			continue
 		}
 
-		roles.beginConnection()
-		result := consumeStream(ctx, api, log, resp, &cursor, roles, dispatch)
+		result := consumeStream(ctx, api, log, resp, &cursor, dispatch)
 		_ = resp.Body.Close()
 		if result.established {
 			attempt = 0
@@ -351,7 +322,7 @@ func (c *streamCursor) advance(id string) {
 	}
 }
 
-func consumeStream(ctx context.Context, api *apiClient, log *logger, resp *http.Response, cursor *streamCursor, roles *roleState, dispatch chan<- delivery) streamResult {
+func consumeStream(ctx context.Context, api *apiClient, log *logger, resp *http.Response, cursor *streamCursor, dispatch chan<- delivery) streamResult {
 	if resp == nil || resp.Body == nil {
 		return streamResult{err: io.ErrUnexpectedEOF}
 	}
@@ -404,7 +375,7 @@ func consumeStream(ctx context.Context, api *apiClient, log *logger, resp *http.
 			}
 			frame := read.frame
 			if frame.Event != "event" {
-				result := processStreamFrame(log, frame, roles, &state)
+				result := processStreamFrame(log, frame, &state)
 				if result.err != nil || result.retryAfter > 0 {
 					result.established = state.established
 					return result
@@ -437,7 +408,6 @@ func consumeStream(ctx context.Context, api *apiClient, log *logger, resp *http.
 				Event:        ev,
 				Received:     receivedAt,
 				BufferWindow: state.bufferWindow,
-				Acting:       func() bool { return roles.acting(ev.ClientID) },
 			}
 			select {
 			case dispatch <- item:
@@ -475,7 +445,7 @@ type connectionState struct {
 	bufferWindow time.Duration
 }
 
-func processStreamFrame(log *logger, frame sseFrame, roles *roleState, state *connectionState) streamResult {
+func processStreamFrame(log *logger, frame sseFrame, state *connectionState) streamResult {
 	switch frame.Event {
 	case "hello":
 		var hello helloFrame
@@ -494,43 +464,7 @@ func processStreamFrame(log *logger, frame sseFrame, roles *roleState, state *co
 			state.bufferWindow = time.Duration(hello.BufferSeconds) * time.Second
 		}
 		if log != nil {
-			log.write("connected", "Connected to up4", map[string]any{"connection_id": hello.ConnectionID})
-		}
-		return streamResult{}
-	case "role":
-		var role roleFrame
-		if err := json.Unmarshal([]byte(frame.Data), &role); err != nil {
-			return streamResult{err: fmt.Errorf("invalid role frame: %w", err)}
-		}
-		assignments := make(map[string]bool, len(role.Assignments))
-		for _, assignment := range role.Assignments {
-			clientID := ""
-			if assignment.ClientID != nil {
-				clientID = *assignment.ClientID
-			}
-			assignments[clientID] = strings.EqualFold(assignment.Role, "acting")
-		}
-		roles.set(assignments)
-		if log != nil {
-			acting, observing := []string{}, []string{}
-			for clientID, act := range assignments {
-				scope := clientID
-				if scope == "" {
-					scope = "company"
-				}
-				if act {
-					acting = append(acting, scope)
-				} else {
-					observing = append(observing, scope)
-				}
-			}
-			slices.Sort(acting)
-			slices.Sort(observing)
-			message := "Role: acting runs handlers, observing only receives"
-			if len(acting) == 0 {
-				message = "Role: observing everywhere; only notify handlers run here"
-			}
-			log.write("role", message, map[string]any{"acting": acting, "observing": observing})
+			log.write("connected", "Connected to upfour", map[string]any{"connection_id": hello.ConnectionID})
 		}
 		return streamResult{}
 	case "snapshot":
@@ -554,7 +488,7 @@ func processStreamFrame(log *logger, frame sseFrame, roles *roleState, state *co
 			if gap.SinceMS > 0 {
 				since = timestamp(time.UnixMilli(gap.SinceMS))
 			}
-			log.write("gap", "Events after the last received one were lost; no handler ran for them", map[string]any{"last_event_id": gap.LastEventID, "reason": gap.Reason, "replay_window_since": since})
+			log.write("gap", gapMessage(gap.Reason), map[string]any{"last_event_id": gap.LastEventID, "reason": gap.Reason, "replay_window_since": since})
 		}
 		return streamResult{}
 	case "goodbye":
@@ -567,7 +501,7 @@ func processStreamFrame(log *logger, frame sseFrame, roles *roleState, state *co
 			message = goodbye.Reason
 		}
 		if log != nil {
-			log.write("goodbye", "up4 closed the stream: "+message, map[string]any{"reason": goodbye.Reason, "retry": goodbye.Retry})
+			log.write("goodbye", "upfour closed the stream: "+message, map[string]any{"reason": goodbye.Reason, "retry": goodbye.Retry})
 		}
 		if !goodbye.Retry {
 			return streamResult{err: &streamTerminalError{message: message}}

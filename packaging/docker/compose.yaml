@@ -8,6 +8,10 @@
 #   4. docker compose up -d && docker compose logs -f
 #      Only once config.yaml exists: Docker would create a directory in its place.
 #
+# Update: git pull && docker compose build --pull && docker compose up -d
+# Put your own changes into compose.override.yaml, which Compose reads as
+# well: git pull stops when a release changes a file you edited.
+#
 # Handlers run inside the container as user 10001. A handler that should act
 # on the NAS itself needs what it calls mounted in, or a forward handler to a
 # local service instead. Handlers never see UP4_API_KEY.
@@ -17,7 +21,7 @@ services:
     image: up4:latest
     build: ../..
     restart: unless-stopped
-    # The name this machine has in up4; without it the container ID is used.
+    # The name this machine has in upfour; without it the container ID is used.
     environment:
       UP4_RUNNER_NAME: office-nas
     env_file: up4.env

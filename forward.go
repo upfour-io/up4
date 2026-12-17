@@ -53,7 +53,7 @@ func (e *engine) executeForward(ctx context.Context, h handlerConfig, body []byt
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
 		return 0, "succeeded"
 	}
-	// Do not copy the local endpoint's response body into an up4 report.
+	// Do not copy the local endpoint's response body into an upfour report.
 	e.writeLog("handler.forward", "forward endpoint returned an error", map[string]any{"handler": h.Name, "status": response.StatusCode})
 	return response.StatusCode, "failed"
 }

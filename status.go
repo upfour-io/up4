@@ -71,7 +71,7 @@ func loadStatus(ctx context.Context, api *apiClient) (statusSnapshot, error) {
 	return s, nil
 }
 
-// counts renders a state map in a fixed order, then any state up4 adds later.
+// counts renders a state map in a fixed order, then any state upfour adds later.
 func counts(m map[string]int, order []string) string {
 	var parts []string
 	seen := map[string]bool{}

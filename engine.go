@@ -8,7 +8,9 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -55,6 +57,9 @@ type runReport struct {
 type reportJob struct {
 	ctx    context.Context
 	report runReport
+	// ended, on the report of a handler's start, is set once that handler has
+	// ended. Its result follows, so a start still waiting then costs no request.
+	ended *atomic.Bool
 }
 
 type engine struct {
@@ -68,6 +73,8 @@ type engine struct {
 	done     chan struct{}
 	mu       sync.Mutex
 	runErr   error
+	ran      bool     // a handler has started
+	idle     []string // up4 replay: why each other handler did not start
 }
 
 func newEngine(api *apiClient, cfg config, stateDir string, log *logger) (*engine, error) {
@@ -100,6 +107,31 @@ func (e *engine) recordError(err error) {
 	}
 }
 
+// notRun keeps why a handler did not start. Only up4 replay reports it; the
+// long-running listener would collect reasons without end.
+func (e *engine) notRun(h handlerConfig, d delivery, reason string) {
+	if !d.Replay {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.idle = append(e.idle, h.Name+": "+reason)
+}
+
+// replayed is the result of up4 replay --run: an error names why nothing ran,
+// so a script never takes "nothing happened" for success.
+func (e *engine) replayed(eventID string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	switch {
+	case e.runErr != nil || e.ran:
+		return e.runErr
+	case len(e.idle) == 0:
+		return failed(1, "no handler ran for event %s: no handlers are configured", eventID)
+	}
+	return failed(1, "no handler ran for event %s (%s)", eventID, strings.Join(e.idle, "; "))
+}
+
 func (e *engine) writeLog(kind, message string, fields map[string]any) {
 	if e.log != nil {
 		e.log.write(kind, message, fields)
@@ -127,12 +159,10 @@ func matchesTags(want, have []string) bool {
 	return len(want) == 0
 }
 
+// eligibility says why a handler may not start for this event at now. up4
+// replay picks the event by hand, so its age does not matter there.
 func eligibility(h handlerConfig, d delivery, now time.Time) string {
-	switch {
-	// notify only tells the person at this machine and needs no role.
-	case h.Type != "notify" && d.Acting != nil && !d.Acting():
-		return "not_acting"
-	case now.Sub(d.Event.CreatedAt) > h.MaxAge:
+	if !d.Replay && now.Sub(d.Event.CreatedAt) > h.MaxAge {
 		return "too_old"
 	}
 	return ""
@@ -167,6 +197,7 @@ func (e *engine) handle(ctx context.Context, d delivery) error {
 		fields := map[string]any{"event_id": ev.ID, "handler": h.Name, "destination": h.destination()}
 		if !matchesRoute(h.Filters, ev) {
 			e.writeLog("filter", "Handler did not match event, client or monitor filters", fields)
+			e.notRun(h, d, "filters do not match")
 			continue
 		}
 		if reason := eligibility(h, d, time.Now()); reason != "" {
@@ -188,6 +219,7 @@ func (e *engine) handle(ctx context.Context, d delivery) error {
 		}
 		if !matchesTags(h.Filters.Tags, tags) {
 			e.writeLog("filter", "Handler did not match tag filters", fields)
+			e.notRun(h, d, "filters do not match")
 			continue
 		}
 		if ev.Simulated && !h.AllowSimulated {
@@ -208,8 +240,12 @@ func (e *engine) handle(ctx context.Context, d delivery) error {
 			e.writeLog("target", "Target host unavailable. Using monitor ID for cooldown", fields)
 		}
 		key := disturbanceKey(ev.ClientID, h.Name, host)
-		store := protections(e.stateDir, h.Name)
-		slot, reason, err := store.reserve(h, d, key)
+		lock := ""
+		// up4 replay --run acts on purpose and takes no lock.
+		if h.once() && !d.Replay {
+			lock = lockKey(h, ev.ClientID, host, ev.Simulated)
+		}
+		run, reason, err := protections(e.stateDir, h.Name).reserve(h, d, key)
 		if err != nil {
 			// A local fault, not a protocol skip: log it, report nothing.
 			e.writeLog("state", "Cannot reserve handler run; handler not started", map[string]any{"handler": h.Name, "event_id": ev.ID, "error": err.Error()})
@@ -225,26 +261,93 @@ func (e *engine) handle(ctx context.Context, d delivery) error {
 			Delivery:       packageDelivery{timestamp(d.Received), max(0, d.Received.Sub(ev.CreatedAt).Milliseconds()), d.Replay, ev.Simulated},
 			DisturbanceKey: key, Handler: packageHandler{h.Name, h.Type},
 		}
-		e.running.Go(func() { e.execute(ctx, h, d, pkg, store, slot) })
+		e.running.Go(func() { e.execute(ctx, h, d, pkg, run, lock) })
 	}
 	return nil
 }
 
-func (e *engine) execute(parent context.Context, h handlerConfig, d delivery, pkg handlerPackage, store protectionStore, slot *os.File) {
-	start := time.Now()
-	body, err := json.Marshal(pkg)
-	reason := eligibility(h, d, time.Now())
-	if reason == "" && parent.Err() != nil {
-		reason = "not_acting"
-	}
-	if reason != "" {
-		if err := store.undo(d.Event.ID); err != nil {
+// execute runs one admitted handler. lock is the lock key of a handler that
+// runs on one machine only; empty for runs_on: every and up4 replay --run.
+func (e *engine) execute(parent context.Context, h handlerConfig, d delivery, pkg handlerPackage, run *reservation, lock string) {
+	token, lockMS := "", int64(-1)
+	// release gives back everything taken for a run that does not start. The
+	// lock goes first: while it is held, no other event could run anyway.
+	release := func() {
+		if token != "" {
+			if err := e.endLock(parent, token, 0); err != nil {
+				e.writeLog("lock", "Could not release the unused lock at upfour; it runs out on its own and upfour records this run as unknown", map[string]any{"handler": h.Name, "event_id": d.Event.ID, "error": err.Error()})
+			}
+		}
+		if err := run.undo(); err != nil {
 			e.writeLog("state", "Could not release unused reservation", map[string]any{"handler": h.Name, "error": err.Error()})
 		}
-		slot.Close()
-		e.skip(parent, h, d, reason)
+	}
+	// stopped says whether the handler may no longer start, and releases it.
+	stopped := func() bool {
+		if parent.Err() != nil {
+			release()
+			e.writeLog("skipped", "Handler not started; the CLI is stopping", map[string]any{"handler": h.Name, "event_id": d.Event.ID})
+			if d.Replay {
+				e.recordError(failed(1, "handler %s not started; the CLI is stopping", h.Name))
+			}
+			return true
+		}
+		if reason := eligibility(h, d, time.Now()); reason != "" {
+			release()
+			e.skip(parent, h, d, reason)
+			return true
+		}
+		return false
+	}
+	if stopped() {
 		return
 	}
+	if lock != "" {
+		asked := time.Now()
+		answer, err := e.takeLock(parent, h, d, lock)
+		lockMS = time.Since(asked).Milliseconds()
+		switch {
+		case err != nil:
+			release()
+			message := "No lock from upfour; handler not started"
+			var remote *apiError
+			if errors.As(err, &remote) && (remote.Status == 401 || remote.Status == 403) {
+				message = "No lock from upfour; handler not started. Locks require runner.report.write on this key; without it, set runs_on: every"
+			}
+			e.writeLog("lock", message, map[string]any{"handler": h.Name, "event_id": d.Event.ID, "error": err.Error()})
+			e.skip(parent, h, d, "lock_unavailable")
+			return
+		case !answer.Acquired:
+			// The reservation stays: the same event again is a duplicate here too.
+			run.done()
+			holder := "another machine"
+			if answer.Holder != nil && answer.Holder.Name != "" {
+				holder = answer.Holder.Name
+			}
+			message, fields := "Handled by "+holder, map[string]any{"handler": h.Name, "event_id": d.Event.ID, "reason": "running_elsewhere", "holder": holder}
+			// An event that already ran leaves no lock to wait for.
+			if answer.ExpiresAt.After(time.Now()) {
+				message += "; lock held until " + answer.ExpiresAt.Local().Format("15:04:05")
+				fields["lock_until"] = timestamp(answer.ExpiresAt)
+			}
+			e.writeLog("skipped", message, fields)
+			return
+		}
+		token = answer.Token
+		// The lock request can take longer than the event may still wait.
+		if stopped() {
+			return
+		}
+	}
+	e.mu.Lock()
+	e.ran = true
+	e.mu.Unlock()
+	start := time.Now()
+	var ended atomic.Bool
+	started := e.report(h, d, "started")
+	started.StartedAt = timestamp(start)
+	e.tell(d, reportJob{ctx: parent, report: started, ended: &ended})
+	body, err := json.Marshal(pkg)
 	ctx, cancel := context.WithTimeout(parent, h.Timeout)
 	code, outcome := -1, "failed"
 	if err == nil {
@@ -261,15 +364,24 @@ func (e *engine) execute(parent context.Context, h handlerConfig, d delivery, pk
 	}
 	cancel()
 	finish := time.Now()
-	slot.Close()
+	ended.Store(true)
+	run.done()
+	if token != "" {
+		if err := e.endLock(parent, token, h.Cooldown); err != nil {
+			e.writeLog("lock", "Could not end the lock at upfour; it runs out on its own", map[string]any{"handler": h.Name, "event_id": d.Event.ID, "error": err.Error()})
+		}
+	}
 	ms := finish.Sub(start).Milliseconds()
 	r := e.report(h, d, "finished")
 	r.StartedAt, r.FinishedAt, r.DurationMS = timestamp(start), timestamp(finish), &ms
 	r.ExitCode, r.Outcome = &code, outcome
-	e.writeLog("finished", "Handler executed", map[string]any{"handler": h.Name, "event_id": d.Event.ID, "outcome": outcome, "exit_code": code, "duration_ms": ms})
-	if reportable(d) {
-		e.queueReport(reportJob{parent, r})
+	fields := map[string]any{"handler": h.Name, "event_id": d.Event.ID, "outcome": outcome, "exit_code": code, "duration_ms": ms}
+	if lockMS >= 0 {
+		// The time the lock request added before the start (Plan 116 R24).
+		fields["lock_ms"] = lockMS
 	}
+	e.writeLog("finished", "Handler executed", fields)
+	e.tell(d, reportJob{ctx: parent, report: r})
 	if d.Replay && outcome != "succeeded" {
 		exit := 1
 		if outcome == "timeout" {
@@ -279,11 +391,18 @@ func (e *engine) execute(parent context.Context, h handlerConfig, d delivery, pk
 	}
 }
 
-// reportable says whether up4 can attach a run report to an incident. Events
+// reportable says whether upfour can attach a run report to an incident. Events
 // without an incident and simulated test events (their incident does not
 // exist) stay in the local log only.
 func reportable(d delivery) bool {
 	return d.Event.IncidentID != "" && !d.Event.Simulated
+}
+
+// tell queues a report unless upfour could not attach it to an incident.
+func (e *engine) tell(d delivery, job reportJob) {
+	if reportable(d) {
+		e.queueReport(job)
+	}
 }
 
 func (e *engine) report(h handlerConfig, d delivery, stage string) runReport {
@@ -297,21 +416,23 @@ func (e *engine) skip(ctx context.Context, h handlerConfig, d delivery, reason s
 		message = "would run " + h.Name
 	}
 	e.writeLog("skipped", message, map[string]any{"handler": h.Name, "event_id": d.Event.ID, "destination": h.destination(), "reason": reason})
+	e.notRun(h, d, reason)
 	// A replay preview reads only; a duplicate is the same event again.
-	if (d.Preview && d.Replay) || reason == "duplicate" || !reportable(d) {
+	if (d.Preview && d.Replay) || reason == "duplicate" {
 		return
 	}
 	r := e.report(h, d, "skipped")
 	r.SkipReason = reason
-	e.queueReport(reportJob{ctx, r})
+	e.tell(d, reportJob{ctx: ctx, report: r})
 }
 
 const (
 	// reportQueueSize holds the reports of a large outage: every handler
-	// reports once for every affected monitor. A full queue drops the report
-	// with a log line; handlers never wait for reporting, or max_age would
-	// turn a delayed restart into a skipped one (Plan 116 R27).
-	reportQueueSize = 1024
+	// reports its start and its result for every affected monitor. A full
+	// queue drops the report with a log line; handlers never wait for
+	// reporting, or max_age would turn a delayed restart into a skipped one
+	// (Plan 116 R27).
+	reportQueueSize = 2048
 	// reportRetryWindow bounds how long one report is retried. The server
 	// takes repeats harmlessly: runner, event, handler and stage identify a
 	// report.
@@ -359,6 +480,9 @@ func (e *engine) sendReport(job reportJob) error {
 	}
 	deadline := time.Now().Add(reportRetryWindow)
 	for attempt := 0; ; attempt++ {
+		if job.ended != nil && job.ended.Load() {
+			return nil
+		}
 		ctx, cancel := context.WithTimeout(job.ctx, 15*time.Second)
 		err = e.api.jsonOnce(ctx, http.MethodPost, "/v1/runner/runs", data, nil)
 		cancel()

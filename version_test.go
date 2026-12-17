@@ -28,12 +28,13 @@ func TestVersionCheck(t *testing.T) {
 		status, code        int
 		text                string
 	}{
-		{"newer", "v0.1.0", `{"version":"v0.2.0","released":"2026-12-01"}`, 200, 0, "v0.2.0 is available (released 2026-12-01). up4 does not update itself"},
+		{"newer", "v0.1.0", `{"version":"v0.2.0","released":"2026-12-01"}`, 200, 0, "v0.2.0 is available (released 2026-12-01). upfour does not update itself"},
 		{"same", "v0.2.0", `{"version":"v0.2.0","released":"2026-12-01"}`, 200, 0, "This is the latest release."},
 		{"newer than published", "v0.3.0", `{"version":"v0.2.0"}`, 200, 0, "This is the latest release."},
-		{"pre-release before release", "v0.2.0-rc.1", `{"version":"v0.2.0"}`, 200, 0, "v0.2.0 is available. up4 does not update itself"},
+		{"pre-release before release", "v0.2.0-rc.1", `{"version":"v0.2.0"}`, 200, 0, "v0.2.0 is available. upfour does not update itself"},
 		{"development build", "dev", `{"version":"v0.2.0","released":"2026-12-01"}`, 200, 0, "This is a development build. The latest release is v0.2.0 (released 2026-12-01)."},
-		{"bad date is dropped", "v0.1.0", `{"version":"v0.2.0","released":"soon"}`, 200, 0, "v0.2.0 is available. up4"},
+		{"commit without a release", "dev-ec84279277bb", `{"version":"v0.2.0"}`, 200, 0, "This is a development build. The latest release is v0.2.0."},
+		{"bad date is dropped", "v0.1.0", `{"version":"v0.2.0","released":"soon"}`, 200, 0, "v0.2.0 is available. upfour"},
 		{"no release yet", "v0.1.0", `not found`, 404, 0, "No release has been published yet."},
 		{"server error", "v0.1.0", `oops`, 500, 5, ""},
 		{"not a version", "v0.1.0", `{"version":"latest"}`, 200, 5, ""},
@@ -71,6 +72,34 @@ func TestVersionWithoutCheckStaysOffline(t *testing.T) {
 	}
 }
 
+// The recorded values are the ones go install and go build write.
+func TestBuildVersion(t *testing.T) {
+	for recorded, want := range map[string]string{
+		"v1.2.3":                                    "v1.2.3",
+		"v1.2.3-rc.1":                               "v1.2.3-rc.1",
+		"v0.0.0-20261201142457-ec84279277bb":        "dev-ec84279277bb",
+		"v1.2.4-0.20261201142457-ec84279277bb":      "dev-ec84279277bb",
+		"v1.2.3-rc.1.0.20261201142457-ec84279277bb": "dev-ec84279277bb",
+		"v1.2.3+dirty":                              "dev",
+		"v1.2.3-rc.1+dirty":                         "dev",
+		"v0.0.0-20261201142457-ec84279277bb+dirty":  "dev",
+		"(devel)": "dev",
+		"":        "dev",
+	} {
+		got := buildVersion(recorded)
+		if got != want {
+			t.Errorf("buildVersion(%q) = %q, want %q", recorded, got, want)
+		}
+		// upfour keeps the version of a request only up to this length.
+		if len(got) > 32 {
+			t.Errorf("buildVersion(%q) = %q is longer than 32 characters", recorded, got)
+		}
+	}
+	if version == "" {
+		t.Error("a build without -ldflags has no version")
+	}
+}
+
 func TestCompareReleases(t *testing.T) {
 	for _, tc := range []struct {
 		a, b string
@@ -87,7 +116,7 @@ func TestCompareReleases(t *testing.T) {
 			t.Errorf("compareReleases(%s, %s) = %d, want %d", tc.a, tc.b, got, tc.want)
 		}
 	}
-	for _, bad := range []string{"dev", "v1.2", "v1.2.3.4", "v01.2.3", "v1.-2.3", ""} {
+	for _, bad := range []string{"dev", "v1.2", "v1.2.3.4", "v01.2.3", "v1.-2.3", "", "v1.2.3+dirty", "v1.2.3-rc.1+dirty", "dev-ec84279277bb"} {
 		if _, ok := parseRelease(bad); ok {
 			t.Errorf("parseRelease(%q) accepted", bad)
 		}

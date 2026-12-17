@@ -13,7 +13,7 @@ import (
 
 // R39: the notify handler shows a desktop notification. It only tells the
 // person at this machine and changes nothing, so it runs on every connected
-// machine, acting or observing.
+// machine and takes no lock.
 
 // notifierCommand returns the program and arguments that show a notification.
 // The texts are passed as arguments, never inside a script, so text from an
@@ -30,7 +30,7 @@ var notifierCommand = func(title, body string) ([]string, error) {
 		if _, err := exec.LookPath("notify-send"); err != nil {
 			return nil, errors.New("notify-send not found; install libnotify-bin (Debian, Ubuntu) or libnotify (Fedora, Arch)")
 		}
-		return []string{"notify-send", "--app-name=up4", "--", title, body}, nil
+		return []string{"notify-send", "--app-name=upfour", "--", title, body}, nil
 	}
 	return nil, fmt.Errorf("desktop notifications need macOS or a Linux desktop, not %s", runtime.GOOS)
 }

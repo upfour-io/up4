@@ -6,13 +6,46 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// latestReleaseURL is the file the release process publishes on the up4
+// version names this build. Release archives set it with
+// -ldflags "-X main.version=v1.2.3"; every other build takes it from what Go
+// recorded, so go install knows its release too.
+var version string
+
+func init() {
+	if version != "" {
+		return
+	}
+	version = "dev"
+	if info, ok := debug.ReadBuildInfo(); ok {
+		version = buildVersion(info.Main.Version)
+	}
+}
+
+// pseudoVersion is what Go records for a commit without a release tag, for
+// example v0.0.0-20261201142457-ec84279277bb.
+var pseudoVersion = regexp.MustCompile(`[-.][0-9]{14}-([0-9a-f]{12})$`)
+
+// buildVersion keeps a release tag and shortens a commit without one to
+// dev-<commit>. Anything else, such as a build with local changes, is dev.
+func buildVersion(recorded string) string {
+	if m := pseudoVersion.FindStringSubmatch(recorded); m != nil {
+		return "dev-" + m[1]
+	}
+	if _, ok := parseRelease(recorded); !ok {
+		return "dev"
+	}
+	return recorded
+}
+
+// latestReleaseURL is the file the release process publishes on the upfour
 // website (scripts/release.sh writes it). up4 version --check sends no key and nothing
 // about this machine beyond the request itself, and it never installs
 // anything: an update stays the user's step.
@@ -53,7 +86,7 @@ func versionCommand(ctx context.Context, args []string, out io.Writer) error {
 		return nil
 	}
 	if compareReleases(version, latest.Version) < 0 {
-		fmt.Fprintf(out, "%s is available%s. up4 does not update itself: update it the way you installed it.\n", latest.Version, released)
+		fmt.Fprintf(out, "%s is available%s. upfour does not update itself: update it the way you installed it.\n", latest.Version, released)
 		return nil
 	}
 	fmt.Fprintln(out, "This is the latest release.")
@@ -99,9 +132,13 @@ type release struct {
 	prerelease string
 }
 
-// parseRelease accepts v1.2.3 and v1.2.3-rc.1, with or without the v.
+// parseRelease accepts v1.2.3 and v1.2.3-rc.1, with or without the v. A +
+// marks a build that is no release, such as v1.2.3+dirty.
 func parseRelease(value string) (release, bool) {
 	var r release
+	if strings.Contains(value, "+") {
+		return r, false
+	}
 	value = strings.TrimPrefix(value, "v")
 	value, r.prerelease, _ = strings.Cut(value, "-")
 	parts := strings.Split(value, ".")

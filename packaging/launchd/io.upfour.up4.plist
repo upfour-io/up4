@@ -10,6 +10,9 @@
     mkdir -p ~/Library/Logs/up4
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.upfour.up4.plist
 
+  Update: install the new version the same way, then
+    launchctl kickstart -k gui/$(id -u)/io.upfour.up4
+
   Stop it with
     launchctl bootout gui/$(id -u)/io.upfour.up4
 -->

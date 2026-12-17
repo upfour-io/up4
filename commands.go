@@ -65,7 +65,7 @@ func testCommand(ctx context.Context, api *apiClient, args []string, out io.Writ
 	}
 	if resolve && len(response.EventIDs) == 2 {
 		fmt.Fprintf(out, "Test incident %s played: incident.opened %s, incident.resolved %s\n", response.IncidentID, response.EventIDs[0], response.EventIDs[1])
-		fmt.Fprintln(out, "Simulated: no incident in up4, nobody alerted, no cost.")
+		fmt.Fprintln(out, "Simulated: no incident in upfour, nobody alerted, no cost.")
 		return nil
 	}
 	fmt.Fprintf(out, "Test event queued: %s (%s)\n", response.EventID, sendType)
@@ -242,7 +242,7 @@ func validateCheckResults(status checkStatusResponse, expected []string) error {
 
 // insightCommand writes an assessment to an incident. The origin is always
 // the runner agent, carrying the configured name and host so the API timeline
-// can distinguish it from a human or an internal up4 assessment.
+// can distinguish it from a human or an internal upfour assessment.
 func insightCommand(ctx context.Context, api *apiClient, args []string, out io.Writer) error {
 	fs := flags("incident insight")
 	headline := fs.String("headline", "", "headline")

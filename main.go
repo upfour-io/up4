@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const usage = `up4 CLI
+const usage = `up4 — the upfour CLI
 
 Receive events on this machine
   up4 login [--key-file <file>]
@@ -32,6 +32,7 @@ Look and wait
   up4 watch [--interval 10s]
   up4 wait <incident-id> [--until resolved|acknowledged] [--timeout 10m]
   up4 check <monitor-id> --now [--wait] [--timeout 60s]
+  up4 monitor list [--client <name | ID | none>] [--json]
 
 Act
   up4 incident insight <incident-id> --headline <text> --point <text> [--point <text> ...] --basis <text>
@@ -53,7 +54,10 @@ An immediate check counts as one check execution per region.
 `
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	if len(os.Args) > 1 && os.Args[1] == guardCommand {
+		os.Exit(guardMain(os.Args[2:]))
+	}
+	ctx, stop := signalContext()
 	err := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 	stop()
 	if err != nil && !errors.Is(err, context.Canceled) {
@@ -113,7 +117,60 @@ func globalArgs(args []string) (globalOptions, []string, error) {
 	return opts, rest, nil
 }
 
+// stopSignal is the cause of the context when Ctrl+C or SIGTERM stops upfour.
+type stopSignal struct{ sig syscall.Signal }
+
+func (s stopSignal) Error() string { return s.sig.String() }
+
+// signalContext ends on the first interrupt or termination and keeps the
+// signal as its cause; later signals are caught and ignored until stop.
+func signalContext() (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		select {
+		case sig := <-signals:
+			if s, ok := sig.(syscall.Signal); ok {
+				cancel(stopSignal{sig: s})
+			} else {
+				cancel(nil)
+			}
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, func() {
+		signal.Stop(signals)
+		cancel(nil)
+	}
+}
+
+// run treats a stop as success only for up4 listen, the service that runs
+// until it is stopped (status --watch and watch return on their own). Any
+// other command stopped before it finished leaves with 128 plus the signal,
+// 130 for Ctrl+C and 143 for SIGTERM, so `up4 wait … && next` does not go on.
 func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer) error {
+	err := runCommandLine(ctx, args, in, out, stderr)
+	if err == nil || !errors.Is(err, context.Canceled) || ctx.Err() == nil {
+		return err
+	}
+	_, rest, parseErr := globalArgs(args)
+	if parseErr != nil || len(rest) == 0 || rest[0] == "listen" {
+		return err
+	}
+	name := rest[0]
+	if (name == "incident" || name == "monitor" || name == "heartbeat" || name == "config") && len(rest) > 1 {
+		name += " " + rest[1]
+	}
+	code, via := 130, "Ctrl+C"
+	var s stopSignal
+	if errors.As(context.Cause(ctx), &s) && s.sig != syscall.SIGINT {
+		code, via = 128+int(s.sig), "SIGTERM"
+	}
+	return failed(code, "%s stopped by %s before it finished", name, via)
+}
+
+func runCommandLine(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer) error {
 	opts, args, err := globalArgs(args)
 	if err != nil {
 		return err
@@ -135,7 +192,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 	case "version":
 		return versionCommand(ctx, args, out)
 	case "login", "logout", "config init", "config check", "listen", "test", "check", "incident insight", "replay",
-		"incident note", "incident ack", "monitor pause", "monitor resume", "heartbeat ping", "run", "status", "watch", "wait":
+		"incident note", "incident ack", "monitor list", "monitor pause", "monitor resume", "heartbeat ping", "run", "status", "watch", "wait":
 	default:
 		return failed(4, "unknown command %q. See up4 --help", command)
 	}
@@ -203,6 +260,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, stderr io.Writer
 		return incidentNoteCommand(ctx, api, args, out)
 	case "incident ack":
 		return incidentAckCommand(ctx, api, args, out)
+	case "monitor list":
+		return monitorListCommand(ctx, api, args, out)
 	case "monitor pause", "monitor resume":
 		return monitorPauseCommand(ctx, api, command, args, out)
 	case "heartbeat ping":
@@ -293,9 +352,16 @@ func listenCommand(ctx context.Context, api *apiClient, cfg config, state string
 	})
 }
 
-func replayCommand(ctx context.Context, api *apiClient, cfg config, state string, args []string, stderr io.Writer) error {
+func replayCommand(ctx context.Context, api *apiClient, cfg config, state string, args []string, stderr io.Writer) (err error) {
 	f := flags("replay")
 	execute := f.Bool("run", false, "execute matched handlers")
+	// main takes a stopped command for success; a replay that was to run
+	// handlers and did not get to all of them has failed.
+	defer func() {
+		if *execute && errors.Is(err, context.Canceled) {
+			err = failed(1, "the replay was stopped before every handler could run")
+		}
+	}()
 	if err := parseFlags(f, reorderCommandArgs(args, nil), 1); err != nil {
 		return err
 	}
@@ -321,9 +387,13 @@ func replayCommand(ctx context.Context, api *apiClient, cfg config, state string
 	if err != nil {
 		return failed(4, "open handler state: %v", err)
 	}
-	if err := engine.handle(ctx, delivery{Event: ev, Received: time.Now(), Replay: true, Preview: !*execute}); err != nil {
-		return err
-	}
+	err = engine.handle(ctx, delivery{Event: ev, Received: time.Now(), Replay: true, Preview: !*execute})
 	engine.wait()
-	return engine.result()
+	switch {
+	case err != nil:
+		return err
+	case !*execute:
+		return engine.result()
+	}
+	return engine.replayed(ev.ID)
 }
